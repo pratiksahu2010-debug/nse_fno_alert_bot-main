@@ -227,7 +227,7 @@ def test_watchdog_closes_when_only_invalid_binary_frames_arrive(monkeypatch):
     manager._clock = lambda: now["value"]
     manager._session_open = lambda: True
     manager.subscribed_at = 100.0
-    manager.handle_frame(b"\\x01bad")  # raw binary frame arrived, but is malformed
+    manager.handle_frame(b"\x01bad")  # raw binary frame arrived, but is malformed
 
     class Socket:
         closed = False
