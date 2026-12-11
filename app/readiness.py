@@ -112,8 +112,7 @@ def readiness_snapshot(engine, runtime, initializing=False, startup_error=None):
         "instrument_market_classified": instrument_market_classified,
         "feed_packet_age_seconds": ws.packet_age_seconds() if ws is not None and hasattr(ws, "packet_age_seconds") else None,
         "feed_valid_packet_age_seconds": (
-            None if ws is None or getattr(ws, "last_valid_packet_at", None) is None
-            else max(0.0, ws._clock() - ws.last_valid_packet_at)
+            ws.valid_packet_age_seconds() if ws is not None and hasattr(ws, "valid_packet_age_seconds") else None
         ),
         "feed_last_error_stage": getattr(ws, "last_error_stage", None) if ws is not None else None,
         "feed_last_handshake_status": getattr(ws, "last_handshake_status", None) if ws is not None else None,
