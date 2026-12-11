@@ -38,12 +38,14 @@ def _session_open(now=None):
 
 class AngelWebsocketManager:
     def __init__(self, session, subscriptions, instrument_map, on_tick, *, before_connect=None,
-                 stale_seconds=30, signal_stale_seconds=5, ping_interval=30, queue_size=5000,
+                 stale_seconds=30, signal_stale_seconds=5, ping_interval=30, pong_timeout=10, queue_size=5000,
                  first_packet_timeout=45, connect_fn=None, session_open=None, clock=time.time):
         self.session, self.subs, self.imap, self.on_tick = session, subscriptions, instrument_map, on_tick
         self.before_connect = before_connect
         self.stale_seconds, self.signal_stale_seconds = stale_seconds, float(signal_stale_seconds)
-        self.ping_interval = ping_interval
+        self.ping_interval = float(ping_interval)
+        self.pong_timeout = max(1.0, float(pong_timeout))
+        self._pong_event = asyncio.Event()
         self.first_packet_timeout = max(10.0, float(first_packet_timeout))
         self._connect = connect_fn or _default_connect
         self._session_open = session_open or _session_open
@@ -52,11 +54,15 @@ class AngelWebsocketManager:
         self.running = self.connected = self.authenticated = self.repairing = False
         self.needs_resync = False
         self.subscribed_at = self.last_packet_at = self.last_tick_at = self.last_pong_at = None
+        self.last_valid_packet_at = None
         self.last_live_tick_at = None
         self.last_seen, self.latest, self._seq = {}, {}, {}
         self.market_status, self.last_market_info_at = {}, None
         self.last_initial_snapshot_at = None
         self.last_error = None
+        self.last_error_stage = None
+        self.last_handshake_status = None
+        self.heartbeat_failures = 0
         self.reconnect_count = self.connection_attempts = 0
         self.received_packets = self.received_ticks = self.received_live_ticks = 0
         self.received_live_packets = self.received_initial_packets = self.received_market_info_packets = 0
@@ -104,18 +110,26 @@ class AngelWebsocketManager:
 
     def stop(self):
         self.running = False
-        if self._ws is not None:
-            asyncio.get_event_loop().create_task(self._safe_close())
+        ws = self._ws
+        if ws is not None:
+            try:
+                asyncio.get_running_loop().create_task(self._safe_close(ws))
+            except RuntimeError:
+                # The run task's cancellation / async context manager still closes it.
+                pass
 
-    async def _safe_close(self):
+    async def _safe_close(self, ws=None):
+        target = ws or self._ws
+        if target is None:
+            return
         try:
-            await self._ws.close()
+            await target.close()
         except Exception:
             pass
 
     async def credentials_updated(self):
         self.session.invalidate()
-        await self._safe_close()
+        await self._safe_close(self._ws)
 
     # ---- frame handling (never blocks on strategy work) ------------------
     def handle_frame(self, frame):
@@ -123,6 +137,7 @@ class AngelWebsocketManager:
         if isinstance(frame, str):
             if frame.strip().lower() == "pong":
                 self.last_pong_at = now
+                self._pong_event.set()
                 return
             try:
                 msg = json.loads(frame)
@@ -133,6 +148,7 @@ class AngelWebsocketManager:
             if any(h in self.last_error.lower() for h in AUTH_HINTS):
                 self.authenticated = False
                 self.session.invalidate()
+                self.needs_resync = True
             log.warning("Angel feed text message: %s", self.last_error)
             return
         self.last_packet_at = now
@@ -153,6 +169,9 @@ class AngelWebsocketManager:
         if age > self.stale_seconds or age < -5:
             self.stale_event_ticks += 1
             return
+        # Count valid mapped exchange packets separately from raw binary frames.
+        # This prevents malformed/unmapped traffic from keeping a dead feed alive.
+        self.last_valid_packet_at = now
         if age > self.signal_stale_seconds:
             self.stale_signal_ticks += 1
             return
@@ -201,13 +220,20 @@ class AngelWebsocketManager:
             self.queue.get_nowait()
 
     async def _heartbeat(self, ws):
+        """Send SmartAPI's application-level ping and require its text pong."""
         while True:
             await asyncio.sleep(self.ping_interval)
-            await ws.send("ping")
-            await asyncio.sleep(min(10, self.ping_interval))
-            ref = self.last_pong_at or 0
-            if self._clock() - ref > self.ping_interval * 2 + 10:
-                log.warning("Angel heartbeat lost; closing socket")
+            self._pong_event.clear()
+            try:
+                await ws.send("ping")
+                await asyncio.wait_for(self._pong_event.wait(), timeout=self.pong_timeout)
+            except asyncio.TimeoutError:
+                self.heartbeat_failures += 1
+                log.warning("Angel heartbeat timeout; no pong within %.1fs; closing socket", self.pong_timeout)
+                await ws.close()
+                return
+            except Exception as exc:
+                log.warning("Angel heartbeat send failed; error_type=%s", type(exc).__name__)
                 await ws.close()
                 return
 
@@ -222,23 +248,23 @@ class AngelWebsocketManager:
             if not self.market_active:
                 continue
             now = self._clock()
-            packet_age = self.packet_age_seconds(now)
-            if packet_age is None:
+            # Watch valid, mapped exchange packets rather than raw binary frames.
+            # Malformed or unmapped traffic must not satisfy the first-packet gate.
+            valid_age = (
+                None if self.last_valid_packet_at is None
+                else max(0.0, now - self.last_valid_packet_at)
+            )
+            if valid_age is None:
                 subscribed_at = self.subscribed_at or now
                 if now - subscribed_at > self.first_packet_timeout:
                     log.warning(
-                        "Angel feed produced no packets after subscription; timeout=%.1fs",
+                        "Angel feed produced no valid mapped packets after subscription; timeout=%.1fs",
                         self.first_packet_timeout,
                     )
                     await ws.close()
                     return
-            elif packet_age > self.stale_seconds * 2:
-                log.warning("Angel feed packet stream stale; age=%.1fs; closing socket", packet_age)
-                await ws.close()
-                return
-            tick_age = self.tick_age_seconds(now)
-            if tick_age is not None and tick_age > self.stale_seconds * 2:
-                log.warning("Angel live tick stream stale; age=%.1fs; closing socket", tick_age)
+            elif valid_age > self.stale_seconds * 2:
+                log.warning("Angel valid packet stream stale; age=%.1fs; closing socket", valid_age)
                 await ws.close()
                 return
 
@@ -262,13 +288,17 @@ class AngelWebsocketManager:
             while self.running:
                 started = None
                 retry_floor = 0
+                stage = "authentication"
+                self.connection_attempts += 1
                 try:
                     await self.session.ensure()
                     self.authenticated = True
+                    stage = "websocket_handshake"
                     async with self._connect(WS_URL, self.session.ws_headers()) as ws:
                         started = time.monotonic()
                         self._ws = ws
-                        self.connection_attempts += 1
+                        self.last_handshake_status = 101
+                        self.last_error_stage = None
                         if self.connection_attempts > 1:
                             self.reconnect_count += 1
                         self.connected = True
@@ -276,9 +306,14 @@ class AngelWebsocketManager:
                         await self._drain()
                         self._seq.clear(); self.last_seen.clear()
                         self.last_live_tick_at = self.last_tick_at = self.last_packet_at = None
+                        self.last_valid_packet_at = None
                         self.last_pong_at = self._clock()
+                        self._pong_event.clear()
+                        stage = "subscription"
                         await self._sync_subscriptions(ws)
                         self.subscribed_at = self._clock()
+                        log.info("Angel WebSocket connected: attempt=%d desired_tokens=%d active_tokens=%d",
+                                 self.connection_attempts, len(self.subs.desired), len(self.subs.active))
                         gate = self.needs_resync or self.connection_attempts > 1
                         self.needs_resync = False
                         helpers = [asyncio.create_task(self._heartbeat(ws)), asyncio.create_task(self._watchdog(ws))]
@@ -287,6 +322,7 @@ class AngelWebsocketManager:
                             self.repairing = True
                             repair = asyncio.create_task(self.before_connect())
                         try:
+                            stage = "receive"
                             async for frame in ws:
                                 if repair is not None and repair.done():
                                     await repair
@@ -307,6 +343,9 @@ class AngelWebsocketManager:
                     raise
                 except Exception as exc:
                     self.last_error = type(exc).__name__
+                    self.last_error_stage = stage
+                    response = getattr(exc, "response", None)
+                    self.last_handshake_status = getattr(response, "status_code", getattr(exc, "status_code", None))
                     text = str(exc).lower()
                     if any(h in text for h in ("401", "403", "unauthor", "login failed")):
                         self.session.invalidate()
@@ -334,6 +373,11 @@ class AngelWebsocketManager:
             "ticks_received": self.received_ticks, "live_ticks_received": self.received_live_ticks,
             "live_packets_received": self.received_live_packets,
             "last_packet_age_sec": self.packet_age_seconds(),
+            "last_valid_packet_age_sec": (None if self.last_valid_packet_at is None else max(0.0, self._clock() - self.last_valid_packet_at)),
+            "last_error_stage": self.last_error_stage,
+            "last_handshake_status": self.last_handshake_status,
+            "last_error_type": self.last_error,
+            "heartbeat_failures": self.heartbeat_failures,
             "invalid_packets": self.invalid_packets, "unmapped_ticks": self.unmapped_ticks,
             "stale_event_ticks": self.stale_event_ticks, "stale_signal_ticks": self.stale_signal_ticks,
             "duplicate_ticks": self.duplicate_ticks, "out_of_order_ticks": self.out_of_order_ticks,
