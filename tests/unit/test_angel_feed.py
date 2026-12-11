@@ -216,3 +216,69 @@ def test_angel_watchdog_closes_socket_when_subscription_never_receives_packet(mo
     monkeypatch.setattr("app.market_data.angel.websocket_manager.asyncio.sleep", advance)
     asyncio.run(manager._watchdog(socket))
     assert socket.closed is True
+
+
+def test_watchdog_closes_when_only_invalid_binary_frames_arrive(monkeypatch):
+    now = {"value": 100.0}
+    ticks = []
+    manager, _ = make_manager([[]], ticks, first_packet_timeout=10)
+    manager._clock = lambda: now["value"]
+    manager._session_open = lambda: True
+    manager.subscribed_at = 100.0
+    manager.last_packet_at = 109.0  # raw frame arrived, but no valid mapped packet
+
+    class Socket:
+        closed = False
+        async def close(self):
+            self.closed = True
+
+    socket = Socket()
+    async def advance(_seconds):
+        now["value"] += 1.0
+    monkeypatch.setattr("app.market_data.angel.websocket_manager.asyncio.sleep", advance)
+    asyncio.run(manager._watchdog(socket))
+    assert socket.closed is True
+
+
+def test_heartbeat_closes_socket_when_smartapi_pong_is_missing():
+    ticks = []
+    manager, _ = make_manager([[]], ticks, ping_interval=0.01, pong_timeout=0.01)
+
+    class Socket:
+        closed = False
+        sent = []
+        async def send(self, message):
+            self.sent.append(message)
+        async def close(self):
+            self.closed = True
+
+    socket = Socket()
+    asyncio.run(manager._heartbeat(socket))
+    assert socket.sent == ["ping"]
+    assert socket.closed is True
+    assert manager.heartbeat_failures == 1
+
+
+def test_heartbeat_accepts_smartapi_text_pong():
+    ticks = []
+    manager, _ = make_manager([[]], ticks, ping_interval=0.001, pong_timeout=0.1)
+
+    class Socket:
+        closed = False
+        sent = []
+        async def send(self, message):
+            self.sent.append(message)
+            manager.handle_frame("pong")
+        async def close(self):
+            self.closed = True
+
+    socket = Socket()
+    async def once():
+        task = asyncio.create_task(manager._heartbeat(socket))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(once())
+    assert socket.sent
+    assert manager.last_pong_at == NOW
+    assert manager.heartbeat_failures == 0
