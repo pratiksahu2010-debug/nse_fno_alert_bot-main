@@ -190,6 +190,8 @@ def test_angel_status_exposes_live_feed_and_queue_diagnostics():
     assert status["active_provider"] == "angel"
     assert status["live_ticks_received"] == 0
     assert "last_packet_age_sec" in status
+    assert "last_valid_packet_age_sec" in status
+    assert status["heartbeat_failures"] == 0
     assert "queue_high_water" in status
 
 
@@ -225,7 +227,7 @@ def test_watchdog_closes_when_only_invalid_binary_frames_arrive(monkeypatch):
     manager._clock = lambda: now["value"]
     manager._session_open = lambda: True
     manager.subscribed_at = 100.0
-    manager.last_packet_at = 109.0  # raw frame arrived, but no valid mapped packet
+    manager.handle_frame(b"\\x01bad")  # raw binary frame arrived, but is malformed
 
     class Socket:
         closed = False
