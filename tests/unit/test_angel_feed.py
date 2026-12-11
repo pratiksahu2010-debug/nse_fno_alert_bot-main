@@ -125,8 +125,9 @@ def make_manager(frames_per_conn, ticks, **kw):
         return FakeConn(FakeWS(frames, sent))
 
     async def on_tick(t): ticks.append(t)
+    kw.setdefault("ping_interval", 999)
     m = AngelWebsocketManager(FakeSession(), subs, imap, on_tick, connect_fn=connect, clock=lambda: NOW,
-                              session_open=lambda: True, ping_interval=999, **kw)
+                              session_open=lambda: True, **kw)
     holder["m"] = m
     return m, sent
 
