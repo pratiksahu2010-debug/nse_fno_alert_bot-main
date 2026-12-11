@@ -435,7 +435,12 @@ class LiveRuntime:
             return
         # Non-blocking, bounded shadow fan-out. Signal processing below is unchanged.
         self.shadow_actors.submit(tick)
-        confirmed = self.engine_manager.on_tick(tick, {"timestamp": tick.timestamp})
+        # Tick-confirmed momentum entries also require the symbol's 5m
+        # warmup context; do not let the fast path bypass the candle gate.
+        if tick.instrument_key in getattr(self, "warmup_blocked_keys", set()):
+            confirmed = []
+        else:
+            confirmed = self.engine_manager.on_tick(tick, {"timestamp": tick.timestamp})
         for signal in confirmed:
             rows = self.hist.get(tick.instrument_key, [])
             if rows and await self._persist_signal(signal, rows[-1]):
