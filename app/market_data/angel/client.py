@@ -5,6 +5,7 @@ unchanged. Rate-limited with bounded retry; never places orders.
 """
 import asyncio
 import logging
+import random
 import time
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -62,32 +63,72 @@ class AngelClient:
             self._last[kind] = self._clock()
 
     async def _post(self, kind, path, body):
+        """POST to Angel with bounded, observable retries and broker-aware pacing."""
+        import httpx
+
         http = await self.session.client()
         relogged = False
+        last_failure = "no response"
         for attempt in range(5):
             await self.session.ensure()
             await self._throttle(kind)
             hdrs = {"Authorization": f"Bearer {self.session.jwt}", **self.session._headers()}
             self.requests += 1
-            resp = await http.post(path, json=body, headers=hdrs)
+            try:
+                resp = await http.post(path, json=body, headers=hdrs)
+            except httpx.TransportError as exc:
+                last_failure = f"transport={type(exc).__name__}"
+                if attempt == 4:
+                    break
+                delay = min(12.0, 1.5 * (2 ** attempt))
+                await self._sleep(delay * random.uniform(0.85, 1.15))
+                continue
+
             try:
                 payload = resp.json()
-            except ValueError:
+            except (ValueError, TypeError):
                 payload = {}
             code = str(payload.get("errorcode", "")) if isinstance(payload, dict) else ""
             msg = str(payload.get("message", "")) if isinstance(payload, dict) else ""
-            if resp.status_code == 200 and isinstance(payload, dict) and payload.get("status"):
+            status = int(resp.status_code)
+            if status == 200 and isinstance(payload, dict) and payload.get("status"):
                 return payload
-            if (code in AUTH_CODES or resp.status_code == 401) and not relogged:
+
+            if (code in AUTH_CODES or status == 401) and not relogged:
                 relogged = True
                 self.session.invalidate()
+                last_failure = f"http={status} code={code or 'none'}"
                 continue
-            if resp.status_code in (403, 429) or "access rate" in msg.lower() or code == "AB1004":
-                self.rate_limit_retries += 1
-                await self._sleep(min(8, 1.5 * 2 ** attempt))
+
+            rate_limited = (
+                status == 429
+                or code == "AB1004"
+                or "access rate" in msg.lower()
+                or "too many request" in msg.lower()
+            )
+            transient = status in (408, 425, 500, 502, 503, 504)
+            if rate_limited or transient:
+                self.rate_limit_retries += int(rate_limited)
+                last_failure = f"http={status} code={code or 'none'}"
+                if attempt == 4:
+                    break
+                retry_after = None
+                try:
+                    retry_after = float(resp.headers.get("Retry-After"))
+                except (AttributeError, TypeError, ValueError):
+                    pass
+                delay = retry_after if retry_after is not None else min(12.0, 1.5 * (2 ** attempt))
+                await self._sleep(max(0.25, delay) * random.uniform(0.9, 1.1))
                 continue
-            raise AngelApiError(f"{path} failed: http={resp.status_code} code={code} message={msg[:100]}")
-        raise AngelApiError(f"{path}: retry budget exhausted")
+
+            # 403 is retried only when Angel explicitly identifies a rate limit;
+            # ordinary permission failures should fail immediately and visibly.
+            raise AngelApiError(
+                f"{path} failed: http={status} code={code or 'none'} "
+                f"message={msg[:100]}"
+            )
+
+        raise AngelApiError(f"{path}: retry budget exhausted ({last_failure})")
 
     def _target(self, key):
         pair = self.imap.by_key.get(key) if self.imap else None
