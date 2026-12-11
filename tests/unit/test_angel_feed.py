@@ -180,3 +180,39 @@ def test_reconnect_restores_subscriptions_and_gates_during_repair():
 
 async def _until_done(m):
     await asyncio.wait_for(m.run(), 4)
+
+
+
+def test_angel_status_exposes_live_feed_and_queue_diagnostics():
+    ticks = []
+    manager, _ = make_manager([[]], ticks)
+    status = manager.status()
+    assert status["active_provider"] == "angel"
+    assert status["live_ticks_received"] == 0
+    assert "last_packet_age_sec" in status
+    assert "queue_high_water" in status
+
+
+def test_angel_watchdog_closes_socket_when_subscription_never_receives_packet(monkeypatch):
+    from app.market_data.angel.websocket_manager import AngelWebsocketManager
+
+    now = {"value": 100.0}
+    ticks = []
+    manager, _ = make_manager([[]], ticks, first_packet_timeout=2)
+    manager._clock = lambda: now["value"]
+    manager._session_open = lambda: True
+    manager.subscribed_at = 100.0
+
+    class Socket:
+        closed = False
+        async def close(self):
+            self.closed = True
+
+    socket = Socket()
+
+    async def advance(_seconds):
+        now["value"] += 1.0
+
+    monkeypatch.setattr("app.market_data.angel.websocket_manager.asyncio.sleep", advance)
+    asyncio.run(manager._watchdog(socket))
+    assert socket.closed is True
