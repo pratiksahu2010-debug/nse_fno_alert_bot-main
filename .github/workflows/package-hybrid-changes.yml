@@ -1,0 +1,38 @@
+name: Package Hybrid strategy changed files
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build changed-files ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_sha="${{ github.event.pull_request.base.sha }}"
+          head_sha="${{ github.event.pull_request.head.sha }}"
+          mkdir -p package
+          git diff --name-only --diff-filter=ACMRT "$base_sha" "$head_sha" > /tmp/changed-files.txt
+          while IFS= read -r path; do
+            [ -f "$path" ] || continue
+            mkdir -p "package/$(dirname "$path")"
+            cp "$path" "package/$path"
+          done < /tmp/changed-files.txt
+          zip -qr hybrid-call-put-changed-files.zip package
+          sha256sum hybrid-call-put-changed-files.zip
+      - name: Upload ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hybrid-call-put-changed-files
+          path: hybrid-call-put-changed-files.zip
+          retention-days: 14

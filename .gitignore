@@ -1,0 +1,8 @@
+__pycache__/
+.pytest_cache/
+.env
+.upstox_access_token.json
+*.db
+reports/*
+!reports/.gitkeep
+.venv/

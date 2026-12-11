@@ -1,0 +1,27 @@
+name: Render Free keepalive
+
+on:
+  schedule:
+    # Wake before the NSE session and keep the free web service warm through close.
+    - cron: "*/5 3-10 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-free-keepalive
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Keep Render instance awake (204 No Content)
+        run: |
+          status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --max-time 90 --retry 2 --retry-delay 5 --retry-all-errors \
+            'https://nse-fno-alert-bot.onrender.com/ping')"
+          test "$status" = "204"
+          echo "Render /ping responded with HTTP $status; no response body is expected."
