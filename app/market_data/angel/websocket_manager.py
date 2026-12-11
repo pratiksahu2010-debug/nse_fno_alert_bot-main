@@ -39,11 +39,12 @@ def _session_open(now=None):
 class AngelWebsocketManager:
     def __init__(self, session, subscriptions, instrument_map, on_tick, *, before_connect=None,
                  stale_seconds=30, signal_stale_seconds=5, ping_interval=30, queue_size=5000,
-                 connect_fn=None, session_open=None, clock=time.time):
+                 first_packet_timeout=45, connect_fn=None, session_open=None, clock=time.time):
         self.session, self.subs, self.imap, self.on_tick = session, subscriptions, instrument_map, on_tick
         self.before_connect = before_connect
         self.stale_seconds, self.signal_stale_seconds = stale_seconds, float(signal_stale_seconds)
         self.ping_interval = ping_interval
+        self.first_packet_timeout = max(10.0, float(first_packet_timeout))
         self._connect = connect_fn or _default_connect
         self._session_open = session_open or _session_open
         self._clock = clock
@@ -211,14 +212,33 @@ class AngelWebsocketManager:
                 return
 
     async def _watchdog(self, ws):
+        """Recycle sockets that connect but never deliver a packet or go stale."""
         while True:
             await asyncio.sleep(1)
             if self.needs_resync:
+                log.warning("Angel feed resync requested; closing socket")
                 await ws.close()
                 return
-            if self.market_active and self.packet_age_seconds() is not None \
-                    and self.packet_age_seconds() > self.stale_seconds * 2:
-                log.warning("Angel feed stale; closing socket")
+            if not self.market_active:
+                continue
+            now = self._clock()
+            packet_age = self.packet_age_seconds(now)
+            if packet_age is None:
+                subscribed_at = self.subscribed_at or now
+                if now - subscribed_at > self.first_packet_timeout:
+                    log.warning(
+                        "Angel feed produced no packets after subscription; timeout=%.1fs",
+                        self.first_packet_timeout,
+                    )
+                    await ws.close()
+                    return
+            elif packet_age > self.stale_seconds * 2:
+                log.warning("Angel feed packet stream stale; age=%.1fs; closing socket", packet_age)
+                await ws.close()
+                return
+            tick_age = self.tick_age_seconds(now)
+            if tick_age is not None and tick_age > self.stale_seconds * 2:
+                log.warning("Angel live tick stream stale; age=%.1fs; closing socket", tick_age)
                 await ws.close()
                 return
 
@@ -311,9 +331,15 @@ class AngelWebsocketManager:
             "ws_connected": self.connected, "ws_authenticated": self.authenticated,
             "active_provider": "angel", "last_tick_age_sec": self.tick_age_seconds(),
             "last_pong_age_sec": self.pong_age_seconds(), "subscribed_tokens": len(self.subs.active),
-            "ticks_received": self.received_ticks, "invalid_packets": self.invalid_packets,
+            "ticks_received": self.received_ticks, "live_ticks_received": self.received_live_ticks,
+            "live_packets_received": self.received_live_packets,
+            "last_packet_age_sec": self.packet_age_seconds(),
+            "invalid_packets": self.invalid_packets, "unmapped_ticks": self.unmapped_ticks,
+            "stale_event_ticks": self.stale_event_ticks, "stale_signal_ticks": self.stale_signal_ticks,
             "duplicate_ticks": self.duplicate_ticks, "out_of_order_ticks": self.out_of_order_ticks,
             "sequence_gaps": self.sequence_gaps, "reconnect_count": self.reconnect_count,
-            "queue_depth": self.queue.qsize(), "queue_overflows": self.queue_overflows,
+            "connection_attempts": self.connection_attempts,
+            "queue_depth": self.queue.qsize(), "queue_high_water": self.queue_high_water,
+            "queue_overflows": self.queue_overflows, "on_tick_errors": self.on_tick_errors,
             "needs_resync": self.needs_resync, "repairing": self.repairing,
         }

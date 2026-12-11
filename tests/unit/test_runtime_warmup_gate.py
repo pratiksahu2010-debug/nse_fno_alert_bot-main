@@ -76,3 +76,43 @@ def test_previous_close_rolls_forward_from_latest_prior_session():
     )
 
     assert runtime.day_refs[key]["previous_close"] == 123.45
+
+
+
+def test_missing_five_minute_warmup_context_gates_new_strategy_evaluation():
+    import asyncio
+    from datetime import datetime, timezone
+
+    runtime = LiveRuntime.__new__(LiveRuntime)
+    key = "NSE_EQ|AAA"
+    candle = SimpleNamespace(
+        instrument_key=key,
+        start=datetime(2026, 12, 11, 9, 15, tzinfo=timezone.utc),
+        end=datetime(2026, 12, 11, 9, 20, tzinfo=timezone.utc),
+    )
+    managed = []
+    evaluated = []
+    runtime._begin_strategy_diagnostic_window = lambda _end: None
+    runtime.session_context_blocked_keys = set()
+    runtime._accept_live_five_candle = lambda _candle: True
+    runtime._remember_session_open = lambda _candle: None
+    runtime._refresh_previous_close_from_history = lambda _key, _now: None
+    runtime.hist = {key: [candle]}
+    runtime.spot_reference_keys = set()
+    runtime.warmup_blocked_keys = {key}
+
+    async def manage(_candle, _rows):
+        managed.append(_candle)
+
+    runtime._manage_trades = manage
+    runtime._record_strategy_result = lambda strategy, signal, reason: evaluated.append(
+        (strategy, signal, reason)
+    )
+
+    asyncio.run(runtime._on_five(candle))
+
+    assert managed == [candle]  # existing paper-trade management remains active
+    assert evaluated == [
+        ("MOMENTUM_EXPLOSION", None, "WARMUP_CONTEXT_UNAVAILABLE"),
+        ("HYBRID_CALL_PUT", None, "WARMUP_CONTEXT_UNAVAILABLE"),
+    ]

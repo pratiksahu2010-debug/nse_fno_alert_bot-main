@@ -64,16 +64,16 @@ jobs:
         run: |
           curl --fail --silent --show-error --max-time 90 \
             --retry 2 --retry-delay 5 --retry-all-errors \
-            "https://nse-fno-alert-bot.onrender.com/ping"
+            "https://nse-fno-alert-bot-main.onrender.com/ping"
 
       - name: Wait for database, Upstox feed and Telegram worker readiness
         shell: bash
         run: |
           for attempt in {1..36}; do
             health="$(curl --silent --show-error --max-time 5 \
-              "https://nse-fno-alert-bot.onrender.com/health" || true)"
+              "https://nse-fno-alert-bot-main.onrender.com/health" || true)"
             ready="$(curl --silent --show-error --max-time 5 \
-              "https://nse-fno-alert-bot.onrender.com/ready" || true)"
+              "https://nse-fno-alert-bot-main.onrender.com/ready" || true)"
             if printf '%s' "$health" | jq -e '.ok == true and .alert_only == true and .order_placement_enabled == false' >/dev/null 2>&1 \
               && printf '%s' "$ready" | jq -e '.ready == true and .alert_only == true and .order_placement_enabled == false' >/dev/null 2>&1; then
               echo "NSE signal bot is fully ready (alert-only; order placement disabled)."

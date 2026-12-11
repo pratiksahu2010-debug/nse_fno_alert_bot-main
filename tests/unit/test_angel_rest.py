@@ -53,7 +53,7 @@ def test_universe_snapshot(tmp_path=None):
 
 
 class Resp:
-    def __init__(self, status, payload): self.status_code, self._p, self.content = status, payload, b"x"
+    def __init__(self, status, payload, headers=None): self.status_code, self._p, self.content, self.headers = status, payload, b"x", headers or {}
     def json(self): return self._p
 
 
@@ -120,3 +120,36 @@ def test_option_chain_feeds_existing_resolver():
     assert res["status"] == "AVAILABLE" and res["option_type"] == "CE"
     contracts = asyncio.run(c.option_contracts("NSE_EQ|2885"))["data"]
     assert len(contracts) == 6 and contracts[0]["lot_size"] == 250
+
+
+
+def test_transient_5xx_retries_and_honors_retry_after():
+    c, http, sleeps = make_client([
+        Resp(503, {"message": "temporarily unavailable"}, {"Retry-After": "2"}),
+        Resp(200, {"status": True, "data": []}),
+    ])
+    out = asyncio.run(c._post("candle", "/historical", {"interval": "FIVE_MINUTE"}))
+    assert out["status"] is True
+    assert len(http.calls) == 2
+    assert 1.8 <= sleeps[0] <= 2.2
+
+
+def test_forbidden_non_rate_limit_fails_without_retry():
+    c, http, _ = make_client([Resp(403, {"errorcode": "NO_ACCESS", "message": "permission denied"})])
+    try:
+        asyncio.run(c._post("candle", "/historical", {}))
+    except AngelApiError as exc:
+        assert "http=403" in str(exc) and "NO_ACCESS" in str(exc)
+    else:
+        raise AssertionError("permission errors must not be treated as rate limits")
+    assert len(http.calls) == 1
+
+
+def test_rate_limit_403_retries_and_keeps_status_visible():
+    c, http, sleeps = make_client([
+        Resp(403, {"message": "Access rate exceeded"}),
+        Resp(200, {"status": True, "data": []}),
+    ])
+    asyncio.run(c._post("candle", "/historical", {}))
+    assert len(http.calls) == 2
+    assert c.rate_limit_retries == 1 and sleeps

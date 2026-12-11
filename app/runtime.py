@@ -435,7 +435,12 @@ class LiveRuntime:
             return
         # Non-blocking, bounded shadow fan-out. Signal processing below is unchanged.
         self.shadow_actors.submit(tick)
-        confirmed = self.engine_manager.on_tick(tick, {"timestamp": tick.timestamp})
+        # Tick-confirmed momentum entries also require the symbol's 5m
+        # warmup context; do not let the fast path bypass the candle gate.
+        if tick.instrument_key in getattr(self, "warmup_blocked_keys", set()):
+            confirmed = []
+        else:
+            confirmed = self.engine_manager.on_tick(tick, {"timestamp": tick.timestamp})
         for signal in confirmed:
             rows = self.hist.get(tick.instrument_key, [])
             if rows and await self._persist_signal(signal, rows[-1]):
@@ -683,11 +688,13 @@ class LiveRuntime:
         from datetime import date,timedelta
         from zoneinfo import ZoneInfo
         from .market_data.models import Candle
-        sem=asyncio.Semaphore(6); today=datetime.now(ZoneInfo(self.settings.timezone)).date(); end=today-timedelta(days=1); start=end-timedelta(days=28)
+        sem=asyncio.Semaphore(2 if self._angel_mode() else 6); today=datetime.now(ZoneInfo(self.settings.timezone)).date(); end=today-timedelta(days=1); start=end-timedelta(days=28)
         completed=0
+        succeeded=0
+        failed=[]
         progress_lock=asyncio.Lock()
         async def load(inst):
-            nonlocal completed
+            nonlocal completed, succeeded
             async with sem:
                 key=inst['instrument_key']
                 try:
@@ -708,6 +715,8 @@ class LiveRuntime:
                     # completed 5m bars too, so cold starts after 09:15 restore the
                     # true session open and opening range before strategies evaluate.
                     await self._hydrate_current_session(key)
+                    if not parsed or not self.day_refs.get(key, {}).get('previous_close'):
+                        raise ValueError("historical 5m warmup returned no usable candles or previous close")
                     if getattr(self.settings, "enable_signal_suite", False):
                         one_end = today - timedelta(days=1)
                         one_start = one_end - timedelta(days=5)
@@ -723,8 +732,15 @@ class LiveRuntime:
                             timezone_name=self.settings.timezone,
                         )
                         self.one_hist[key] = one_parsed[-1500:]
+                    succeeded += 1
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
-                    log.warning('Warmup failed for %s: %s',key,exc)
+                    failed.append(key)
+                    log.warning(
+                        'Warmup failed for %s: error_type=%s detail=%s',
+                        key, type(exc).__name__, str(exc)[:180],
+                    )
                 finally:
                     async with progress_lock:
                         completed += 1
@@ -750,15 +766,27 @@ class LiveRuntime:
         self.warmup_blocked_keys = {
             inst['instrument_key'] for inst in feed_instruments
             if not self.hist.get(inst['instrument_key'])
+            or not self.day_refs.get(inst['instrument_key'], {}).get('previous_close')
         }
         self.suite_warmup_blocked_keys = {
             inst['instrument_key'] for inst in feed_instruments
             if getattr(self.settings, 'enable_signal_suite', False)
             and len(self.one_hist.get(inst['instrument_key'], [])) < 2
         }
+        log.info(
+            'Warmup result: provider=%s succeeded=%d/%d failed=%d five_minute_blocked=%d suite_one_minute_blocked=%d session_context_blocked=%d',
+            'angel' if self._angel_mode() else 'upstox',
+            succeeded, len(feed_instruments), len(failed), len(self.warmup_blocked_keys),
+            len(self.suite_warmup_blocked_keys), len(self.session_context_blocked_keys),
+        )
+        if failed:
+            log.warning(
+                'Warmup failed instrument keys (%d): %s',
+                len(failed), ','.join(failed[:30]),
+            )
         if self.warmup_blocked_keys or self.suite_warmup_blocked_keys:
             log.warning(
-                'Warmup degraded: legacy_blocked=%d suite_blocked=%d; other instruments remain active',
+                'Warmup degraded: five_minute_blocked=%d suite_one_minute_blocked=%d; affected instruments remain signal-gated',
                 len(self.warmup_blocked_keys), len(self.suite_warmup_blocked_keys),
             )
 
@@ -917,8 +945,12 @@ class LiveRuntime:
         if c.instrument_key in getattr(self,"spot_reference_keys",set()):
             return
         await self._manage_trades(c, rows)
-        # Momentum reports insufficient historical warmup as a rejection. ORB
-        # remains eligible from independently restored/live opening-range context.
+        # Continue managing existing paper trades, but never generate a new
+        # signal from a symbol whose required historical 5m context is missing.
+        if c.instrument_key in getattr(self, "warmup_blocked_keys", set()):
+            self._record_strategy_result("MOMENTUM_EXPLOSION", None, "WARMUP_CONTEXT_UNAVAILABLE")
+            self._record_strategy_result("HYBRID_CALL_PUT", None, "WARMUP_CONTEXT_UNAVAILABLE")
+            return
         df=pd.DataFrame([{"open":x.open,"high":x.high,"low":x.low,"close":x.close,"volume":x.volume} for x in rows],index=pd.DatetimeIndex(pd.to_datetime([x.start for x in rows],utc=True)))
         inst=getattr(self,"signal_instrument_by_key",{}).get(c.instrument_key)
         if inst is None:
