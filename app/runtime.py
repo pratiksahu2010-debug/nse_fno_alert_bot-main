@@ -234,6 +234,7 @@ class LiveRuntime:
                 stale_seconds=self.settings.websocket_stale_seconds,
                 signal_stale_seconds=getattr(self.settings, "signal_tick_max_age_seconds", 5),
                 queue_size=self.settings.angel_queue_size,
+                first_packet_timeout=getattr(self.settings, "angel_first_packet_timeout_seconds", 45),
             )
         else:
             self.ws=WebsocketManager(
