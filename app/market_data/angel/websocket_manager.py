@@ -85,6 +85,8 @@ class AngelWebsocketManager:
         return None if self.last_packet_at is None else max(0.0, (now or self._clock()) - self.last_packet_at)
     def pong_age_seconds(self, now=None):
         return None if self.last_pong_at is None else max(0.0, (now or self._clock()) - self.last_pong_at)
+    def valid_packet_age_seconds(self, now=None):
+        return None if self.last_valid_packet_at is None else max(0.0, (now or self._clock()) - self.last_valid_packet_at)
 
     def feed_fresh(self, now=None):
         if self.repairing or self.needs_resync or not self.connected or not self.authenticated or self.subscribed_at is None:
@@ -373,7 +375,7 @@ class AngelWebsocketManager:
             "ticks_received": self.received_ticks, "live_ticks_received": self.received_live_ticks,
             "live_packets_received": self.received_live_packets,
             "last_packet_age_sec": self.packet_age_seconds(),
-            "last_valid_packet_age_sec": (None if self.last_valid_packet_at is None else max(0.0, self._clock() - self.last_valid_packet_at)),
+            "last_valid_packet_age_sec": self.valid_packet_age_seconds(),
             "last_error_stage": self.last_error_stage,
             "last_handshake_status": self.last_handshake_status,
             "last_error_type": self.last_error,
