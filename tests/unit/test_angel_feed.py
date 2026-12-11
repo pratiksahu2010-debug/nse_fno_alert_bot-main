@@ -125,8 +125,9 @@ def make_manager(frames_per_conn, ticks, **kw):
         return FakeConn(FakeWS(frames, sent))
 
     async def on_tick(t): ticks.append(t)
+    kw.setdefault("ping_interval", 999)
     m = AngelWebsocketManager(FakeSession(), subs, imap, on_tick, connect_fn=connect, clock=lambda: NOW,
-                              session_open=lambda: True, ping_interval=999, **kw)
+                              session_open=lambda: True, **kw)
     holder["m"] = m
     return m, sent
 
@@ -190,6 +191,8 @@ def test_angel_status_exposes_live_feed_and_queue_diagnostics():
     assert status["active_provider"] == "angel"
     assert status["live_ticks_received"] == 0
     assert "last_packet_age_sec" in status
+    assert "last_valid_packet_age_sec" in status
+    assert status["heartbeat_failures"] == 0
     assert "queue_high_water" in status
 
 
@@ -216,3 +219,69 @@ def test_angel_watchdog_closes_socket_when_subscription_never_receives_packet(mo
     monkeypatch.setattr("app.market_data.angel.websocket_manager.asyncio.sleep", advance)
     asyncio.run(manager._watchdog(socket))
     assert socket.closed is True
+
+
+def test_watchdog_closes_when_only_invalid_binary_frames_arrive(monkeypatch):
+    now = {"value": 100.0}
+    ticks = []
+    manager, _ = make_manager([[]], ticks, first_packet_timeout=10)
+    manager._clock = lambda: now["value"]
+    manager._session_open = lambda: True
+    manager.subscribed_at = 100.0
+    manager.handle_frame(b"\x01bad")  # raw binary frame arrived, but is malformed
+
+    class Socket:
+        closed = False
+        async def close(self):
+            self.closed = True
+
+    socket = Socket()
+    async def advance(_seconds):
+        now["value"] += 1.0
+    monkeypatch.setattr("app.market_data.angel.websocket_manager.asyncio.sleep", advance)
+    asyncio.run(manager._watchdog(socket))
+    assert socket.closed is True
+
+
+def test_heartbeat_closes_socket_when_smartapi_pong_is_missing():
+    ticks = []
+    manager, _ = make_manager([[]], ticks, ping_interval=0.01, pong_timeout=0.01)
+
+    class Socket:
+        closed = False
+        sent = []
+        async def send(self, message):
+            self.sent.append(message)
+        async def close(self):
+            self.closed = True
+
+    socket = Socket()
+    asyncio.run(manager._heartbeat(socket))
+    assert socket.sent == ["ping"]
+    assert socket.closed is True
+    assert manager.heartbeat_failures == 1
+
+
+def test_heartbeat_accepts_smartapi_text_pong():
+    ticks = []
+    manager, _ = make_manager([[]], ticks, ping_interval=0.001, pong_timeout=0.1)
+
+    class Socket:
+        closed = False
+        sent = []
+        async def send(self, message):
+            self.sent.append(message)
+            manager.handle_frame("pong")
+        async def close(self):
+            self.closed = True
+
+    socket = Socket()
+    async def once():
+        task = asyncio.create_task(manager._heartbeat(socket))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(once())
+    assert socket.sent
+    assert manager.last_pong_at == NOW
+    assert manager.heartbeat_failures == 0

@@ -31,7 +31,7 @@ def _expiry(text):
 
 
 class AngelClient:
-    def __init__(self, session, candle_interval=0.4, quote_interval=1.1, clock=time.monotonic, sleep=asyncio.sleep):
+    def __init__(self, session, candle_interval=0.9, quote_interval=1.1, clock=time.monotonic, sleep=asyncio.sleep):
         self.session = session
         self.intervals = {"candle": candle_interval, "quote": quote_interval}
         self._last = {}

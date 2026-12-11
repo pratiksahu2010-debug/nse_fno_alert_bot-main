@@ -327,6 +327,11 @@ async def health():
         ),
         "feed_stale_signal_ticks": getattr(ws, "stale_signal_ticks", 0) if ws else 0,
         "feed_packet_age_seconds": ws.packet_age_seconds() if ws else None,
+        "feed_valid_packet_age_seconds": (
+            ws.valid_packet_age_seconds() if ws is not None and hasattr(ws, "valid_packet_age_seconds") else None
+        ),
+        "feed_heartbeat_failures": getattr(ws, "heartbeat_failures", 0) if ws else 0,
+        "feed_last_error_type": getattr(ws, "last_error", None) if ws else None,
         "feed_market_status": ws.market_status if ws else {},
         "feed_cas_market_status": getattr(ws, "cas_market_status", {}) if ws else {},
         "feed_pre_open_session_status": getattr(ws, "pre_open_session_status", {}) if ws else {},
