@@ -77,3 +77,5 @@ class Settings(BaseSettings):
     angel_api_key:str=''; angel_client_code:str=''; angel_password:str=''; angel_totp_secret:str=''
     angel_max_subscriptions:int=Field(1000,ge=1,le=1000)
     angel_queue_size:int=Field(5000,ge=100)
+    angel_first_packet_timeout_seconds:int=Field(45,ge=10,le=300)
+    angel_pong_timeout_seconds:int=Field(10,ge=3,le=20)
